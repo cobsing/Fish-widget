@@ -1,0 +1,543 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Proje dosyalarini olustur
+        run: |
+          true
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+              plugins {
+                  id("com.android.application") version "8.5.2"
+                  id("org.jetbrains.kotlin.android") version "1.9.24"
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "BalikWidget"
+          include(":app")
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.cobs.balik"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.cobs.balik"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.work:work-runtime-ktx:2.9.1")
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="Balık Widget"
+                  android:icon="@drawable/fish_happy"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".FishWidget"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/fish_widget_info" />
+                  </receiver>
+
+                  <receiver
+                      android:name=".FeedReceiver"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/cobs/balik
+          cat > app/src/main/java/com/cobs/balik/Fish.kt <<'EOF'
+          package com.cobs.balik
+
+          import android.Manifest
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.BroadcastReceiver
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.drawable.Icon
+          import android.os.Build
+          import android.widget.RemoteViews
+          import android.widget.Toast
+          import androidx.work.ExistingPeriodicWorkPolicy
+          import androidx.work.PeriodicWorkRequestBuilder
+          import androidx.work.Worker
+          import androidx.work.WorkerParameters
+          import java.util.concurrent.TimeUnit
+
+          /** Balığın durumu. Süreleri (dakika) buradan değiştirebilirsin. */
+          object FishState {
+              const val HUNGRY_AFTER_MIN = 240L      // 4 saat: acıkıyor
+              const val STARVING_AFTER_MIN = 480L    // 8 saat: çok aç
+              const val NOTIFY_AFTER_MIN = 300L      // 5 saat: ilk bildirim
+              const val NOTIFY_REPEAT_MIN = 180L     // sonra 3 saatte bir hatırlat
+
+              private fun prefs(c: Context) = c.getSharedPreferences("fish", Context.MODE_PRIVATE)
+
+              fun lastFed(c: Context): Long {
+                  val p = prefs(c)
+                  var t = p.getLong("fed", 0L)
+                  if (t == 0L) {
+                      t = System.currentTimeMillis()
+                      p.edit().putLong("fed", t).apply()
+                  }
+                  return t
+              }
+
+              fun feed(c: Context) {
+                  prefs(c).edit()
+                      .putLong("fed", System.currentTimeMillis())
+                      .putLong("notified", 0L)
+                      .apply()
+              }
+
+              fun minutesSinceFed(c: Context): Long =
+                  (System.currentTimeMillis() - lastFed(c)) / 60000
+
+              fun minutesSinceNotified(c: Context): Long {
+                  val t = prefs(c).getLong("notified", 0L)
+                  return if (t == 0L) Long.MAX_VALUE else (System.currentTimeMillis() - t) / 60000
+              }
+
+              fun setNotified(c: Context) {
+                  prefs(c).edit().putLong("notified", System.currentTimeMillis()).apply()
+              }
+          }
+
+          class FishWidget : AppWidgetProvider() {
+
+              override fun onUpdate(c: Context, mgr: AppWidgetManager, ids: IntArray) {
+                  ids.forEach { mgr.updateAppWidget(it, build(c)) }
+                  HungerWorker.schedule(c)
+              }
+
+              override fun onEnabled(c: Context) {
+                  HungerWorker.schedule(c)
+              }
+
+              companion object {
+                  fun updateAll(c: Context) {
+                      val mgr = AppWidgetManager.getInstance(c)
+                      val ids = mgr.getAppWidgetIds(ComponentName(c, FishWidget::class.java))
+                      ids.forEach { mgr.updateAppWidget(it, build(c)) }
+                  }
+
+                  fun feedIntent(c: Context): PendingIntent = PendingIntent.getBroadcast(
+                      c, 0, Intent(c, FeedReceiver::class.java),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+
+                  private fun ago(min: Long) = when {
+                      min < 1 -> "az önce"
+                      min < 60 -> "$min dk önce"
+                      else -> "${min / 60} sa önce"
+                  }
+
+                  fun build(c: Context): RemoteViews {
+                      val min = FishState.minutesSinceFed(c)
+                      val (fish, status) = when {
+                          min < FishState.HUNGRY_AFTER_MIN -> R.drawable.fish_happy to "Mutlu 😊"
+                          min < FishState.STARVING_AFTER_MIN -> R.drawable.fish_hungry to "Acıkıyor 😕"
+                          else -> R.drawable.fish_hungry to "Çok aç! 😭"
+                      }
+                      return RemoteViews(c.packageName, R.layout.widget_fish).apply {
+                          setImageViewResource(R.id.fish1, fish)
+                          setImageViewResource(R.id.fish2, fish)
+                          setTextViewText(R.id.status, status)
+                          setTextViewText(R.id.last_fed, "Son yem: ${ago(min)}")
+                          setOnClickPendingIntent(R.id.feed_btn, feedIntent(c))
+                      }
+                  }
+              }
+          }
+
+          /** Widget'taki ve bildirimdeki "Besle" butonu. */
+          class FeedReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  FishState.feed(c)
+                  c.getSystemService(NotificationManager::class.java).cancel(1)
+                  FishWidget.updateAll(c)
+                  Toast.makeText(c, "Nom nom 🐟", Toast.LENGTH_SHORT).show()
+              }
+          }
+
+          /** 15 dakikada bir çalışır: widget'ı yeniler, balık açsa bildirim atar. */
+          class HungerWorker(ctx: Context, p: WorkerParameters) : Worker(ctx, p) {
+
+              override fun doWork(): Result {
+                  val c = applicationContext
+                  FishWidget.updateAll(c)
+                  if (FishState.minutesSinceFed(c) >= FishState.NOTIFY_AFTER_MIN &&
+                      FishState.minutesSinceNotified(c) >= FishState.NOTIFY_REPEAT_MIN
+                  ) notifyHungry(c)
+                  return Result.success()
+              }
+
+              private fun notifyHungry(c: Context) {
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) return
+
+                  val nm = c.getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("hunger", "Balık açlık", NotificationManager.IMPORTANCE_DEFAULT)
+                  )
+                  val open = PendingIntent.getActivity(
+                      c, 1, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val feed = Notification.Action.Builder(
+                      Icon.createWithResource(c, R.drawable.fish_happy), "Besle", FishWidget.feedIntent(c)
+                  ).build()
+                  val hours = FishState.minutesSinceFed(c) / 60
+                  val n = Notification.Builder(c, "hunger")
+                      .setSmallIcon(R.drawable.fish_happy)
+                      .setContentTitle("Balığın aç! 🐟")
+                      .setContentText("$hours saattir yem yemedi. Hadi besle!")
+                      .setContentIntent(open)
+                      .addAction(feed)
+                      .setAutoCancel(true)
+                      .build()
+                  nm.notify(1, n)
+                  FishState.setNotified(c)
+              }
+
+              companion object {
+                  fun schedule(c: Context) {
+                      val req = PeriodicWorkRequestBuilder<HungerWorker>(15, TimeUnit.MINUTES).build()
+                      androidx.work.WorkManager.getInstance(c)
+                          .enqueueUniquePeriodicWork("hunger", ExistingPeriodicWorkPolicy.KEEP, req)
+                  }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/cobs/balik
+          cat > app/src/main/java/com/cobs/balik/MainActivity.kt <<'EOF'
+          package com.cobs.balik
+
+          import android.Manifest
+          import android.app.Activity
+          import android.appwidget.AppWidgetManager
+          import android.content.ComponentName
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+
+                  HungerWorker.schedule(this)
+
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(pad, pad, pad, pad)
+                      setBackgroundColor(Color.parseColor("#FF4FC3F7"))
+                  }
+                  val info = TextView(this).apply {
+                      text = "🐠 Balık Widget\n\nAna ekrana uzun bas → Widget'lar → Balık Widget.\nBildirim iznini vermeyi unutma."
+                      textSize = 18f
+                      setTextColor(Color.WHITE)
+                      gravity = Gravity.CENTER
+                  }
+                  val pin = Button(this).apply {
+                      text = "Widget'ı ana ekrana ekle"
+                      setOnClickListener {
+                          val m = AppWidgetManager.getInstance(this@MainActivity)
+                          if (m.isRequestPinAppWidgetSupported) {
+                              m.requestPinAppWidget(ComponentName(this@MainActivity, FishWidget::class.java), null, null)
+                          } else {
+                              Toast.makeText(this@MainActivity, "Elle ekle: ana ekrana uzun bas → Widget'lar", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
+                  root.addView(info)
+                  root.addView(pin)
+                  setContentView(root)
+              }
+          }
+          EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/widget_fish.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/widget_bg"
+              android:padding="10dp">
+
+              <ImageView
+                  android:layout_width="16dp" android:layout_height="16dp"
+                  android:layout_gravity="top|start"
+                  android:layout_marginStart="40dp" android:layout_marginTop="46dp"
+                  android:src="@drawable/bubble" />
+              <ImageView
+                  android:layout_width="10dp" android:layout_height="10dp"
+                  android:layout_gravity="top|center_horizontal"
+                  android:layout_marginTop="70dp"
+                  android:src="@drawable/bubble" />
+              <ImageView
+                  android:layout_width="22dp" android:layout_height="22dp"
+                  android:layout_gravity="top|end"
+                  android:layout_marginEnd="46dp" android:layout_marginTop="40dp"
+                  android:src="@drawable/bubble" />
+              <ImageView
+                  android:layout_width="12dp" android:layout_height="12dp"
+                  android:layout_gravity="center_vertical|end"
+                  android:layout_marginEnd="90dp" android:layout_marginTop="20dp"
+                  android:src="@drawable/bubble" />
+
+              <ViewFlipper
+                  android:id="@+id/flipper"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:layout_marginTop="26dp"
+                  android:layout_marginBottom="44dp"
+                  android:autoStart="true"
+                  android:flipInterval="2200"
+                  android:inAnimation="@android:anim/fade_in"
+                  android:outAnimation="@android:anim/fade_out">
+
+                  <ImageView
+                      android:id="@+id/fish1"
+                      android:layout_width="72dp" android:layout_height="54dp"
+                      android:layout_gravity="center_vertical|start"
+                      android:layout_marginStart="20dp"
+                      android:scaleX="-1"
+                      android:src="@drawable/fish_happy" />
+                  <ImageView
+                      android:id="@+id/fish2"
+                      android:layout_width="72dp" android:layout_height="54dp"
+                      android:layout_gravity="center_vertical|end"
+                      android:layout_marginEnd="20dp"
+                      android:src="@drawable/fish_happy" />
+              </ViewFlipper>
+
+              <TextView
+                  android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:layout_gravity="top|start"
+                  android:text="🫧 Balığım"
+                  android:textColor="#FFFFFFFF" android:textSize="16sp" android:textStyle="bold"
+                  android:shadowColor="#66004A7A" android:shadowDx="0" android:shadowDy="2" android:shadowRadius="3" />
+
+              <TextView
+                  android:id="@+id/status"
+                  android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:layout_gravity="top|end"
+                  android:textColor="#FFFFFFFF" android:textSize="14sp" android:textStyle="bold"
+                  android:shadowColor="#66004A7A" android:shadowDx="0" android:shadowDy="2" android:shadowRadius="3" />
+
+              <LinearLayout
+                  android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:layout_gravity="bottom"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal">
+
+                  <TextView
+                      android:id="@+id/last_fed"
+                      android:layout_width="0dp" android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:textColor="#FFFFFFFF" android:textSize="12sp"
+                      android:shadowColor="#66004A7A" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="2" />
+
+                  <TextView
+                      android:id="@+id/feed_btn"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:background="@drawable/btn_bg"
+                      android:paddingStart="18dp" android:paddingEnd="18dp"
+                      android:paddingTop="8dp" android:paddingBottom="8dp"
+                      android:text="🍤 Besle"
+                      android:textColor="#FFFFFFFF" android:textSize="14sp" android:textStyle="bold"
+                      android:shadowColor="#88105A10" android:shadowDx="0" android:shadowDy="1" android:shadowRadius="2" />
+              </LinearLayout>
+          </FrameLayout>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/fish_widget_info.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="180dp"
+              android:minHeight="110dp"
+              android:targetCellWidth="3"
+              android:targetCellHeight="2"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_fish"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/widget_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item>
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="270"
+                          android:startColor="#FF8BE3FF"
+                          android:centerColor="#FF2FB5EA"
+                          android:endColor="#FF1AA17F" />
+                      <corners android:radius="26dp" />
+                      <stroke android:width="2dp" android:color="#99FFFFFF" />
+                  </shape>
+              </item>
+              <item android:height="70dp" android:gravity="top"
+                  android:left="4dp" android:right="4dp" android:top="4dp">
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="270"
+                          android:startColor="#77FFFFFF"
+                          android:endColor="#08FFFFFF" />
+                      <corners android:radius="22dp" />
+                  </shape>
+              </item>
+          </layer-list>
+          EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bubble.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="oval">
+              <solid android:color="#33FFFFFF" />
+              <stroke android:width="1.5dp" android:color="#AAFFFFFF" />
+          </shape>
+          EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/btn_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item>
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="270"
+                          android:startColor="#FFA6F06A"
+                          android:endColor="#FF37A52A" />
+                      <corners android:radius="18dp" />
+                      <stroke android:width="1.5dp" android:color="#BBFFFFFF" />
+                  </shape>
+              </item>
+              <item android:height="14dp" android:gravity="top"
+                  android:left="6dp" android:right="6dp" android:top="2dp">
+                  <shape android:shape="rectangle">
+                      <gradient android:angle="270"
+                          android:startColor="#88FFFFFF"
+                          android:endColor="#10FFFFFF" />
+                      <corners android:radius="10dp" />
+                  </shape>
+              </item>
+          </layer-list>
+          EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/fish_happy.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="72dp" android:height="54dp"
+              android:viewportWidth="64" android:viewportHeight="48">
+              <path android:fillColor="#FFFF8A1F" android:pathData="M48,24 L63,10 C61,18 61,30 63,38 Z" />
+              <path android:fillColor="#FFFF7A00" android:pathData="M26,12 C30,3 38,5 41,12 Z" />
+              <path android:fillColor="#FFFF9F3F" android:pathData="M6,24 C14,6 40,6 52,24 C40,42 14,42 6,24 Z" />
+              <path android:fillColor="#FFFFD08A" android:pathData="M10,27 C20,36 38,36 48,27 C40,38 18,38 10,27 Z" />
+              <path android:fillColor="#99FFFFFF" android:pathData="M14,18 C22,10 36,10 44,17 C34,14 22,14 14,18 Z" />
+              <path android:fillColor="#FFFFFFFF" android:pathData="M14,22 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0 Z" />
+              <path android:fillColor="#FF1B3A57" android:pathData="M16,22 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0 Z" />
+              <path android:strokeColor="#FF1B3A57" android:strokeWidth="1.2" android:fillColor="#00000000"
+                  android:pathData="M8,28 Q11,31 14,29" />
+          </vector>
+          EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/fish_hungry.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="72dp" android:height="54dp"
+              android:viewportWidth="64" android:viewportHeight="48">
+              <path android:fillColor="#FF6F8CA8" android:pathData="M48,24 L63,10 C61,18 61,30 63,38 Z" />
+              <path android:fillColor="#FF5F7E9C" android:pathData="M26,12 C30,3 38,5 41,12 Z" />
+              <path android:fillColor="#FF86A3BD" android:pathData="M6,24 C14,6 40,6 52,24 C40,42 14,42 6,24 Z" />
+              <path android:fillColor="#FFB8CCDD" android:pathData="M10,27 C20,36 38,36 48,27 C40,38 18,38 10,27 Z" />
+              <path android:fillColor="#66FFFFFF" android:pathData="M14,18 C22,10 36,10 44,17 C34,14 22,14 14,18 Z" />
+              <path android:fillColor="#FFFFFFFF" android:pathData="M14,22 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0 Z" />
+              <path android:fillColor="#FF1B3A57" android:pathData="M16,23 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0 Z" />
+              <path android:strokeColor="#FF1B3A57" android:strokeWidth="1.2" android:fillColor="#00000000"
+                  android:pathData="M13,17 L21,19" />
+              <path android:strokeColor="#FF1B3A57" android:strokeWidth="1.2" android:fillColor="#00000000"
+                  android:pathData="M8,30 Q11,27 14,29" />
+          </vector>
+          EOF
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug --no-daemon -Pandroid.useAndroidX=true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BalikWidget-APK
+          path: app/build/outputs/apk/debug/*.apk
